@@ -27,7 +27,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     private const string PluginGuid = "com.musicmaniac.skilleffectsextended";
     private const string PluginName = "Skill Effects Extended";
-    private const string PluginVersion = "1.1.2";
+    private const string PluginVersion = "1.2.0";
     private const string SkillsExtendedGuid = "com.cj.skillsextended";
     private const string ContinuousLoadAmmoGuid = "com.ozen.continuousloadammo";
 
@@ -46,7 +46,12 @@ public sealed class Plugin : BaseUnityPlugin
     internal static ConfigEntry<float> BackpackErgonomicsPercentPerLevel = null!;
     internal static ConfigEntry<float> ObjectivePlantTimePercentPerLevel = null!;
     internal static ConfigEntry<float> VehicleExtractionTimePercentPerLevel = null!;
+    internal static ConfigEntry<float> ExtractionAvailabilityPercentPerLevel = null!;
+    internal static ConfigEntry<float> QuestRewardClaimTimePercentPerLevel = null!;
+    internal static ConfigEntry<float> InsuranceClaimTimePercentPerLevel = null!;
+    internal static bool MailClaimServerAvailable { get; set; }
     internal static ConfigEntry<bool> LogObjectivePlantTimer = null!;
+    private readonly MailClaimSettingsSync _mailClaimSettingsSync = new();
 
     private static Plugin? Instance { get; set; }
     private static readonly Lazy<ConfigEntry<float>?> ContinuousLoadAmmoSpeedLimit =
@@ -103,6 +108,17 @@ public sealed class Plugin : BaseUnityPlugin
         VehicleExtractionTimePercentPerLevel = BindReduction(
             "Charisma - Vehicle Extraction Time", "ReductionPercentPerLevel", 1f,
             "Percentage of paid vehicle extraction time removed per Charisma level.");
+        ExtractionAvailabilityPercentPerLevel = BindReduction(
+            "Charisma - Extract Availability", "BonusPercentPerLevel", 1f,
+            "Percentage points added to an extract's opening chance per Charisma level, capped at 100%. Applies when a raid loads. Extracts with a 0% or 100% base chance are unchanged.");
+        QuestRewardClaimTimePercentPerLevel = BindReduction(
+            "Charisma - Quest Reward Claim Time", "BonusPercentPerLevel", 1f,
+            "Percentage of the original quest reward claim time added per Charisma level. Requires the server component. Applies to newly sent rewards.");
+        InsuranceClaimTimePercentPerLevel = BindReduction(
+            "Charisma - Insurance Claim Time", "BonusPercentPerLevel", 1f,
+            "Percentage of the original insurance claim time added per Charisma level. Requires the server component. Applies when insurance returns are sent.");
+        QuestRewardClaimTimePercentPerLevel.SettingChanged += OnMailClaimSettingsChanged;
+        InsuranceClaimTimePercentPerLevel.SettingChanged += OnMailClaimSettingsChanged;
         LogObjectivePlantTimer = Config.Bind(
             "Debug", "LogObjectivePlantTimer", true,
             "Log the plant timer, Attention level, and reduction when a quest plant begins.");
@@ -118,6 +134,7 @@ public sealed class Plugin : BaseUnityPlugin
         new ObjectivePlantTimePatch().Enable();
         new ObjectivePlantActionTimePatch().Enable();
         new VehicleExtractionTimePatch().Enable();
+        new ExtractionAvailabilityPatch().Enable();
         if (ContinuousLoadAmmoAvailable)
         {
             TryEnableUiPatch(new ContinuousLoadAmmoStartPatch());
@@ -142,6 +159,33 @@ public sealed class Plugin : BaseUnityPlugin
             $"{BackpackErgonomicsPercentPerLevel.Value:0.##}% per level; objective planting time " +
             $"{ObjectivePlantTimePercentPerLevel.Value:0.##}% per Attention level; vehicle extraction time " +
             $"{VehicleExtractionTimePercentPerLevel.Value:0.##}% per Charisma level.");
+    }
+
+    /// <summary>
+    /// Synchronizes claim settings after SPT has initialized its HTTP client and session.
+    /// </summary>
+    private async void Start() => await SynchronizeMailClaimSettingsAsync();
+
+    /// <summary>
+    /// Applies F12 edits to future reward messages without requiring a server restart.
+    /// </summary>
+    private async void OnMailClaimSettingsChanged(object sender, EventArgs args) =>
+        await SynchronizeMailClaimSettingsAsync();
+
+    /// <summary>
+    /// Reports synchronization failures without interrupting gameplay or advertising inactive bonuses.
+    /// </summary>
+    private async System.Threading.Tasks.Task SynchronizeMailClaimSettingsAsync()
+    {
+        try
+        {
+            await _mailClaimSettingsSync.SynchronizeAsync();
+        }
+        catch (Exception exception)
+        {
+            MailClaimServerAvailable = false;
+            Logger.LogWarning($"Could not synchronize mail claim settings. Install the matching Skill Effects Extended server component. {exception.Message}");
+        }
     }
 
     /// <summary>
@@ -274,6 +318,24 @@ public sealed class Plugin : BaseUnityPlugin
     /// </summary>
     internal static float GetVehicleExtractionTimeReductionPercent(int level) =>
         GetReductionPercent(level, VehicleExtractionTimePercentPerLevel.Value);
+
+    /// <summary>
+    /// Returns the percentage points Charisma adds to eligible extract availability rolls.
+    /// </summary>
+    internal static float GetExtractionAvailabilityBonusPercent(int level) =>
+        GetReductionPercent(level, ExtractionAvailabilityPercentPerLevel.Value);
+
+    /// <summary>
+    /// Calculates the additional quest reward claim time, as a percentage of its original duration.
+    /// </summary>
+    internal static float GetQuestRewardClaimTimeBonusPercent(int level) =>
+        Math.Max(0, level) * QuestRewardClaimTimePercentPerLevel.Value;
+
+    /// <summary>
+    /// Calculates the additional insurance claim time, as a percentage of its original duration.
+    /// </summary>
+    internal static float GetInsuranceClaimTimeBonusPercent(int level) =>
+        Math.Max(0, level) * InsuranceClaimTimePercentPerLevel.Value;
 
     /// <summary>
     /// Writes objective planting diagnostics when the debug setting is enabled.
@@ -1299,11 +1361,22 @@ internal static class SkillEffectDisplayRegistry
 
         if (skill.Id == ESkillId.Charisma)
         {
-            return CreateVisible(new[]
+            var buffs = new List<SkillEffectDisplayBuff>
             {
                 CreateBuff("Reduces vehicle extraction time",
-                    Plugin.GetVehicleExtractionTimeReductionPercent(skill.Level), EBuffId.CharismaExfiltrationDiscount)
-            });
+                    Plugin.GetVehicleExtractionTimeReductionPercent(skill.Level), EBuffId.CharismaExfiltrationDiscount),
+                CreateBuff("Increases extract opening chance",
+                    Plugin.GetExtractionAvailabilityBonusPercent(skill.Level), EBuffId.CharismaExfiltrationDiscount)
+            };
+            if (Plugin.MailClaimServerAvailable)
+            {
+                buffs.Add(CreateBuff("Increases quest reward claim time",
+                    Plugin.GetQuestRewardClaimTimeBonusPercent(skill.Level), EBuffId.CharismaAdditionalDailyQuests));
+                buffs.Add(CreateBuff("Increases insurance claim time",
+                    Plugin.GetInsuranceClaimTimeBonusPercent(skill.Level), EBuffId.CharismaInsuranceDiscount));
+            }
+
+            return CreateVisible(buffs.ToArray());
         }
 
         if (skill.Id == ESkillId.LightVests)

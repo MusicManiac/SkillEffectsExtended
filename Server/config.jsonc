@@ -1,0 +1,6 @@
+{
+  // Defaults used until a profile synchronizes its settings from the client's F12 menu.
+  // Each level adds this percentage of the original claim duration (e.g. level 20 at 1% = 20% longer).
+  "questRewardClaimTimePercentPerLevel": 1.0,
+  "insuranceClaimTimePercentPerLevel": 1.0
+}
